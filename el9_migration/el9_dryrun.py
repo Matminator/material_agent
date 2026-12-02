@@ -24,7 +24,24 @@ import traceback
 # invoke.py runs with the project root as cwd and imports `src.*` from there.
 sys.path.insert(0, os.getcwd())
 
-RUN = "production_run_27-05-2026_fork_28_09_2026"
+def _live_run() -> str:
+    """Basename of the live run dir, from config/default.yaml:WORKING_DIR.
+
+    Resolved, never hardcoded: a constant is silently wrong the moment the live
+    fork changes, and it would verify an idle fork while reporting success.
+    vasp_backlog_cleanup.py:_live_fork and vasp_standby_sweep.py:_live_run
+    resolve it the same way, for the same reason.
+    """
+    import re
+    cfg = os.path.join("config", "default.yaml")
+    with open(cfg) as fh:
+        m = re.search(r"^\s*WORKING_DIR\s*:\s*['\"]?([^'\"\s]+)", fh.read(), re.M)
+    if not m:
+        raise SystemExit(f"could not read WORKING_DIR from {cfg}")
+    return os.path.basename(m.group(1).rstrip("/"))
+
+
+RUN = _live_run()
 EXPLOG_PKL = os.path.join(RUN, "vasp_calcs", "explog.pkl")
 CANVAS_PKL = os.path.join(RUN, "canvas.pickle")
 CKPT_DB = os.path.join(RUN, "checkpoints.sqlite")
@@ -168,6 +185,6 @@ ok = sum(1 for _, p, _ in results if p)
 for name, passed, _ in results:
     print(f"  {'PASS' if passed else 'FAIL'}  {name}")
 print(f"\n{ok}/{len(results)} passed")
-print("VERDICT:", "SAFE to start on venv_el9" if ok == len(results)
-      else "DO NOT START -- see failures above")
+print("VERDICT:", f"SAFE to start on venv_driver (run dir: {RUN})"
+      if ok == len(results) else "DO NOT START -- see failures above")
 sys.exit(0 if ok == len(results) else 1)
