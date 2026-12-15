@@ -101,7 +101,13 @@ import asyncio  # If needed for defining async_func
 async def _arXiv_search(arxiv_search_query, context):  # Your async operation
     config = var.OTHER_GLOBAL_VARIABLES
     ursaWorkspace = Path(os.path.join(var.my_WORKING_DIRECTORY, "ursa_workspace"))
-    llm = ChatAnthropic(model="claude-haiku-4-5-20251001", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0)
+    # Haiku 5.5, and no temperature: 5.5 rejects non-default sampling with a 400.
+    # 10x cheaper than haiku-4-5 ($0.10/$0.50 per MTok vs $1.00/$5.00), and 4.5's
+    # "not sooner than" floor (2026-10-15) has already lapsed, so it is the model
+    # here with the least remaining notice. Thinking is adaptive-on by default
+    # (4.5 needed budget_tokens, so it was off); this is a one-shot leaf call
+    # that holds no conversation state, so that costs tokens and nothing else.
+    llm = ChatAnthropic(model="claude-haiku-5-5", api_key=config['ANTHROPIC_API_KEY'])
     agent = ArxivAgent(llm=llm, process_images=False, max_results=10, workspace=ursaWorkspace)
     result = await agent.ainvoke(
         arxiv_search_query=arxiv_search_query, 
@@ -3614,7 +3620,8 @@ def get_convergence_suggestions(
     # config = load_config(os.path.join('./config', "default.yaml"))
     config = var.OTHER_GLOBAL_VARIABLES
     # llm = ChatAnthropic(model="claude-3-7-sonnet-20250219", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0)
-    workerllm = ChatAnthropic(model="claude-haiku-4-5", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0)
+    # Haiku 5.5, no temperature -- see the note in _arXiv_search above.
+    workerllm = ChatAnthropic(model="claude-haiku-5-5", api_key=config['ANTHROPIC_API_KEY'])
     # llm = ChatAnthropic(model="claude-3-5-sonnet-20241022", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0)
     # workerllm = ChatAnthropic(model="claude-3-5-sonnet-20241022", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0)
     # llm = AzureChatOpenAI(model="gpt-4o", api_version="2024-08-01-preview", api_key=config["OpenAI_API_KEY"], azure_endpoint = config["OpenAI_BASE_URL"])

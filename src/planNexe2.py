@@ -1403,21 +1403,44 @@ def create_planning_graph(config: dict) -> StateGraph:
     # Define the model
     # llm = ChatAnthropic(model="claude-haiku-4-5-20251001", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0)
     # workerllm = ChatAnthropic(model="claude-haiku-4-5-20251001", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0, tool_choice="auto")
-    # claude-sonnet-4-5-20250929 was RETIRED on 2026-11-30 and now returns 404
-    # not_found_error. Sonnet 4.6 is the lowest-friction replacement: it is the
-    # only served Sonnet that still accepts temperature=0.0 -- claude-sonnet-5-5
-    # and claude-sonnet-5 reject non-default sampling with a 400. Moving further
-    # forward therefore means dropping temperature here as well.
-    llm = ChatAnthropic(model="claude-sonnet-4-6", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0)
-    workerllm = ChatAnthropic(model="claude-sonnet-4-6", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0, tool_choice="auto")
+    # NO temperature: claude-sonnet-5-5 rejects any non-default sampling value
+    # with `400 \`temperature\` is deprecated for this model.` (so does
+    # claude-haiku-5-5 in src/tools.py). API version 2026-10-21 removes
+    # temperature/top_p/top_k on every model, so this is the end state anyway.
+    #
+    # NO thinking either, which means adaptive thinking is ON. Sonnet 4.6 ran
+    # with thinking off, because omitting the parameter meant off; on 5.5
+    # omitting it means on. That is deliberate. Turning it back off would need
+    # thinking={"type": "between_tools"} here and {"type": "disabled"} for
+    # Haiku -- the two families reject each other's spelling.
+    #
+    # What thinking-on actually means here, measured 2026-12-15 on this venv
+    # (langchain-anthropic 1.3.3) through the real create_agent path:
+    #   * assistant content DOES carry a signed thinking block, with empty text
+    #     ({'signature': '...', 'thinking': '', 'type': 'thinking'}), because
+    #     display defaults to "omitted". A plain bind_tools+invoke does NOT show
+    #     them -- only the create_agent path does, so test on that path.
+    #   * replaying that history verbatim is fine: a 2-turn tool-using replay
+    #     returned no 400. Preserved thinking's check accepts append-only.
+    # The one path NOT exercised is HARD-watermark compaction, which drops
+    # evicted steps out of the agent's live context -- a prefix edit, which is
+    # what the history-editing check looks for. _summarize_evicted itself is
+    # safe (it builds a fresh one-shot prompt and never replays history), so the
+    # exposure is the agent's next call after eviction, and enforcement there is
+    # documented as "might or might not" 400. If it does start 400ing on the
+    # compaction path, the one-line fix is to add
+    # thinking={"type": "between_tools"} to the two models below (Haiku in
+    # src/tools.py wants {"type": "disabled"} instead -- each family rejects the
+    # other's spelling), which restores exactly the Sonnet 4.6 behaviour.
+    llm = ChatAnthropic(model="claude-sonnet-5-5", api_key=config['ANTHROPIC_API_KEY'])
+    workerllm = ChatAnthropic(model="claude-sonnet-5-5", api_key=config['ANTHROPIC_API_KEY'], tool_choice="auto")
     # Built ONCE and injected into worker_agent_node, rather than constructed inline
     # per compaction as it used to be. It now runs on the HARD-watermark path (the
     # agent ignored the report nudge), so it needs a retry and a bounded output --
     # a transient 529 here must not take down a 30-day campaign.
     summarizer_llm = ChatAnthropic(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5-5",
         api_key=config['ANTHROPIC_API_KEY'],
-        temperature=0.0,
         max_tokens=1500,
     ).with_retry(stop_after_attempt=3)
     # workerllm = ChatAnthropic(model="claude-3-5-sonnet-20241022", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0)
