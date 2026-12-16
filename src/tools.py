@@ -102,12 +102,11 @@ async def _arXiv_search(arxiv_search_query, context):  # Your async operation
     config = var.OTHER_GLOBAL_VARIABLES
     ursaWorkspace = Path(os.path.join(var.my_WORKING_DIRECTORY, "ursa_workspace"))
     # Haiku 5.5, and no temperature: 5.5 rejects non-default sampling with a 400.
-    # 10x cheaper than haiku-4-5 ($0.10/$0.50 per MTok vs $1.00/$5.00), and 4.5's
-    # "not sooner than" floor (2026-10-15) has already lapsed, so it is the model
-    # here with the least remaining notice. Thinking is adaptive-on by default
-    # (4.5 needed budget_tokens, so it was off); this is a one-shot leaf call
-    # that holds no conversation state, so that costs tokens and nothing else.
-    llm = ChatAnthropic(model="claude-haiku-5-5", api_key=config['ANTHROPIC_API_KEY'])
+    # 10x cheaper than haiku-4-5, whose retirement floor (2026-10-15) has lapsed.
+    # thinking disabled: ursa's ArxivAgent does urllib.parse.quote(response.content),
+    # which needs a str. Thinking on makes .content a list of blocks, and it raises.
+    llm = ChatAnthropic(model="claude-haiku-5-5", api_key=config['ANTHROPIC_API_KEY'],
+                        thinking={"type": "disabled"})
     agent = ArxivAgent(llm=llm, process_images=False, max_results=10, workspace=ursaWorkspace)
     result = await agent.ainvoke(
         arxiv_search_query=arxiv_search_query, 
@@ -3663,8 +3662,9 @@ def get_convergence_suggestions(
                 ]
                 agent_response = workerllm.invoke(invokingMsg)
                 
-                finalSuggestion += agent_response.content + "\n\n"
-                print(agent_response + "\n\n")
+                # .text, not .content: with thinking on, .content is a list of blocks
+                finalSuggestion += agent_response.text + "\n\n"
+                print(agent_response.text + "\n\n")
                 write_history(repr(agent_response))
             else:
                 fileTrimed = True
@@ -3690,8 +3690,9 @@ def get_convergence_suggestions(
                 ]
                 agent_response = workerllm.invoke(invokingMsg)
                 
-                finalSuggestion += agent_response.content + "\n\n"
-                print(agent_response + "\n\n")
+                # .text, not .content: with thinking on, .content is a list of blocks
+                finalSuggestion += agent_response.text + "\n\n"
+                print(agent_response.text + "\n\n")
                 write_history(repr(agent_response))
 
             

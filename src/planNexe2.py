@@ -1,4 +1,9 @@
-from langchain.agents.structured_output import ToolStrategy
+# ProviderStrategy (native structured output), not ToolStrategy: ToolStrategy makes
+# create_agent force tool_choice="any" (factory.py:1202), which Sonnet 5.5 rejects.
+# ToolStrategy is no longer imported: nothing uses it, and it carried the only
+# automatic schema retry (handle_errors defaults to True) -- which is why
+# StructuredOutputError now has to be handled at the supervisor call site.
+from langchain.agents.structured_output import ProviderStrategy, StructuredOutputError
 from langchain.agents.middleware import ToolCallLimitMiddleware, AgentMiddleware, ModelRequest, wrap_tool_call, before_model
 from langchain.agents import create_agent, AgentState
 
@@ -149,9 +154,17 @@ class myPastStep(BaseModel):
     )
     timeStamp: Any = Field(description="The time when the step is completed.")
     timeSpent: str = Field(description="The time spent on this step.")
+# NO DEFAULT on `kind`, here or in Response/Advance/Repeat below. A default takes
+# the field out of the variant's `required` list, so Anthropic's constrained
+# decoding may emit {"action": {"comment": ...}} with no kind at all -- and
+# Act.action is a TAGGED union, which reads the tag before it builds the variant,
+# so the default is never reached and _coerce_action does not repair it. The
+# default therefore removes the guarantee and gives nothing back. Required makes
+# the bad answer unemittable. Checked: all 40 sampled stored Acts in the live
+# checkpoint already carry kind, so this does not break resume.
 class Plan(BaseModel):
     """Need to add/modify current plan, which is going to be followed by your worker agents in future"""
-    kind: Literal["plan"] = "plan"
+    kind: Literal["plan"]
     steps: List[myStep] = Field(
         description=f"""
         Steps to follow in future. Each step is a tuple of (step, agent). agent can only be chosen from {members}.
@@ -163,7 +176,7 @@ class Plan(BaseModel):
     
 class Response(BaseModel):
     """Supervisor's proposed final answer for boss review."""
-    kind: Literal["response"] = "response"
+    kind: Literal["response"]
     response: str
 
 # The two ways to keep going with the CURRENT plan, named for what they do to the
@@ -173,13 +186,13 @@ class Response(BaseModel):
 # src/supervisor_actions.py for the outage that came of it.
 class Advance(BaseModel):
     """Finish the first step of the current plan and execute the SECOND step next, unchanged. The first step is REMOVED, so the plan must hold at least two steps."""
-    kind: Literal["advance"] = "advance"
+    kind: Literal["advance"]
     comment: str = Field(description="any comment from the supervisor if needed, otherwise just put 'First step finished, continue to execute the second step of the original plan.'")
 
 
 class Repeat(BaseModel):
     """Execute the CURRENT first step of the plan AGAIN. The plan is NOT modified and no step is removed. Use this when the current step is a standing duty that should keep cycling."""
-    kind: Literal["repeat"] = "repeat"
+    kind: Literal["repeat"]
     comment: str = Field(description="why the current step should be executed again rather than advanced past.")
 
 
@@ -510,20 +523,12 @@ def handle_tool_errors(request, handler):
             tool_call_id=request.tool_call["id"]
         )
 
-_act_failures = {"count": 0}
-
-def on_act_parse_error(exc: Exception) -> str:
-    _act_failures["count"] += 1
-    print(f"[Act parse #{_act_failures['count']}] {type(exc).__name__}: {exc}")
-    # whatever string you return is what the model sees as the tool error
-    if _act_failures["count"] > 3:
-        exit()
-    
-    return (
-        "Your previous tool call did not match the Act schema. "
-        "Return exactly one of {Plan, Advance, Repeat, Response} as `action`, "
-        "with the inner fields directly — do NOT wrap in {'Repeat': {...}}."
-    )
+# on_act_parse_error / _act_failures lived here. Deleted with the ToolStrategy ->
+# ProviderStrategy move: ProviderStrategy has no handle_errors, so nothing called
+# them any more, and leaving them suggested a schema-retry safety net that did not
+# exist. Their replacement is the StructuredOutputError clause in the supervisor's
+# retry loop. (_act_failures never reset either, so its budget of 3 was per PROCESS
+# LIFETIME, not per round.)
 
 teamCapability = """
 <DFT Agent>:
@@ -927,8 +932,30 @@ def supervisor_chain_node(state, config, agent=None, name=None):
             # corrected. This comment used to claim the opposite (that retries
             # share a namespace and append); they do not.
             agent_response = _stream_agent(agent, supervisorMessage, inner_cfg)
+        except StructuredOutputError as e:
+            # ProviderStrategy has no handle_errors, so a schema failure arrives
+            # here instead of being retried inside the agent. With `kind` now
+            # required (see the note on Plan) there is no KNOWN reachable trigger
+            # left; this exists so that an unknown one costs three retries instead
+            # of the campaign. Appends to supervisorMessage, NOT to
+            # old_supervisorMessage, so a semantic warning from an earlier attempt
+            # survives instead of being clobbered. The message stands alone
+            # because the retrying agent has no memory of it -- see the namespace
+            # note above.
+            print(f"[Act schema, {sup_good_patient} retries left] {type(e).__name__}: {e}")
+            supervisorMessage = supervisorMessage + (
+                "\n\nWARNING: the last answer did not match the Act schema. In "
+                "`action`, give the `kind` field -- exactly one of \"plan\", "
+                "\"advance\", \"repeat\", \"response\" -- together with that "
+                "variant's own fields."
+            )
+            continue
         except Exception as e:
-            # fall back to a default Act, retry with a smaller schema, escalate to a human, etc.
+            # NOT a schema failure: transient API errors (529 after the SDK's own
+            # max_retries=2), _stream_agent's exhausted-namespace RuntimeError, etc.
+            # These still end the run. Known gap, deliberately left: a bounded
+            # retry-with-backoff here, and at the boss and worker call sites that
+            # have no guard at all, is a separate change.
             print(f"Supervisor halted: structured output failures: {e}")
             exit()
 
@@ -1438,10 +1465,14 @@ def create_planning_graph(config: dict) -> StateGraph:
     # per compaction as it used to be. It now runs on the HARD-watermark path (the
     # agent ignored the report nudge), so it needs a retry and a bounded output --
     # a transient 529 here must not take down a 30-day campaign.
+    # 8000, not 1500: max_tokens caps thinking + answer together, and with thinking
+    # on a 1500 cap can be spent entirely on thinking, returning a truncated or
+    # empty summary. This is the one model here with an explicit cap -- the other
+    # two default to 128000. Still bounded, which is the point of having a cap.
     summarizer_llm = ChatAnthropic(
         model="claude-sonnet-5-5",
         api_key=config['ANTHROPIC_API_KEY'],
-        max_tokens=1500,
+        max_tokens=8000,
     ).with_retry(stop_after_attempt=3)
     # workerllm = ChatAnthropic(model="claude-3-5-sonnet-20241022", api_key=config['ANTHROPIC_API_KEY'],temperature=0.0)
     # llm = AzureChatOpenAI(model="gpt-4o", api_version="2024-08-01-preview", api_key=config["OpenAI_API_KEY"], azure_endpoint = config["OpenAI_BASE_URL"])
@@ -1489,7 +1520,7 @@ def create_planning_graph(config: dict) -> StateGraph:
         model=llm, # <-- Same as supervisor
         tools=boss_tools,
         system_prompt=boss_prompt,
-        response_format=ToolStrategy(BossReview),
+        response_format=ProviderStrategy(BossReview),
         middleware=[StateSyncMiddleware(), DisableParallelToolCallsMiddleware(), handle_tool_errors]
     )
     boss_agent_node = functools.partial(boss_node, agent=boss_agent, name="Boss_Agent")
@@ -1508,8 +1539,10 @@ def create_planning_graph(config: dict) -> StateGraph:
         model=llm,
         tools=supervisor_tools, 
         system_prompt=supervisor_prompt,
-        # Structured output via ToolStrategy (tool-calling fallback)
-        response_format=ToolStrategy(Act, handle_errors=on_act_parse_error),  # Or ProviderStrategy for native models
+        # NOTE: ProviderStrategy has no handle_errors, so the in-agent retry that
+        # ToolStrategy gave this agent is gone. It is replaced OUTSIDE the agent,
+        # by the StructuredOutputError clause in the sup_good loop below.
+        response_format=ProviderStrategy(Act),
         middleware=[StateSyncMiddleware(), DisableParallelToolCallsMiddleware(), handle_tool_errors]  # Middleware to handle tool errors and cap structured output retries
     )
     
@@ -1547,7 +1580,7 @@ def create_planning_graph(config: dict) -> StateGraph:
         model=workerllm,
         tools=dft_tools,
         system_prompt=dft_agent_prompt,
-        response_format=ToolStrategy(wokerResponse),
+        response_format=ProviderStrategy(wokerResponse),
         middleware=[StateSyncMiddleware(), DisableParallelToolCallsMiddleware(), handle_tool_errors]
     )
     dft_node = functools.partial(worker_agent_node, agent=dft_agent, name="DFT_Agent")
@@ -1581,7 +1614,7 @@ def create_planning_graph(config: dict) -> StateGraph:
         model=workerllm,
         tools=oer_tools,
         system_prompt=oer_agent_prompt,
-        response_format=ToolStrategy(wokerResponse),
+        response_format=ProviderStrategy(wokerResponse),
         middleware=[StateSyncMiddleware(), DisableParallelToolCallsMiddleware(), prevent_redundant_polling, handle_tool_errors]
     )
     oer_node = functools.partial(worker_agent_node, agent=oer_agent, name="OER_Agent", summarizer=summarizer_llm)
@@ -1602,7 +1635,7 @@ def create_planning_graph(config: dict) -> StateGraph:
         model=workerllm,
         tools=hpc_tools,
         system_prompt=hpc_agent_prompt,
-        response_format=ToolStrategy(wokerResponse),
+        response_format=ProviderStrategy(wokerResponse),
         middleware=[StateSyncMiddleware(), DisableParallelToolCallsMiddleware(), handle_tool_errors]
     )
     hpc_node = functools.partial(worker_agent_node, agent=hpc_agent, name="HPC_Agent")
