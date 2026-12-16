@@ -1662,7 +1662,6 @@ footer.pagefoot code {
       <p>The main code base for this work &mdash; the screening workflow, the agent and
       the analysis behind this page &mdash; is at
       <a href="https://github.com/Matminator/material_agent">github.com/Matminator/material_agent</a>.</p>
-      <div class="todo"><b>More details coming soon.</b></div>
 
       <h3>Funding</h3>
       <ul>
@@ -3475,24 +3474,17 @@ document.querySelectorAll("#tabbar button").forEach(b =>
     (n ? '<span class="n">' + esc(n) + "</span>" : "") + "</div>";
 
   document.getElementById("stats-science").innerHTML = [
-    card(etaCands, "materials with an overpotential",
-         pctOf(etaCands, CANDS.length) + " of all started \u00b7 " + etaSites.length +
-         " ladders across " + per(etaSites.length, etaCands) + " sites each"),
-    card(oCands, "materials with an O* binding energy",
-         pctOf(oCands, CANDS.length) + " of all started \u00b7 " +
-         per(oEnergies.length, oCands) + " O* energies each"),
-    card(CANDS.length, "Total number of materials for which calculations started",
-         "every candidate the agent registered, pursued or abandoned"),
+    card(etaCands, "materials with an overpotential"),
+    card(oCands, "materials with an O* binding energy"),
+    card(CANDS.length, "Total number of materials for which calculations started"),
   ].join("");
 
   /* Site-level volume. A different unit from the funnel above - these have no
      shared denominator with it - so it gets its own row rather than being
      interleaved, which is what made the single braided row unreadable. */
   document.getElementById("stats-computed").innerHTML = [
-    card(etaSites.length, "overpotentials computed",
-         "one per complete ladder, in both conventions"),
-    card(oEnergies.length, "O* binding energies computed",
-         "G(O), one per relaxed site"),
+    card(etaSites.length, "overpotentials computed"),
+    card(oEnergies.length, "O* binding energies computed"),
     /* Empty third cell, on purpose: it keeps this row's columns under the
        matching ones in the funnel above - overpotential, then O*, then the
        all-materials total, which has no site-level counterpart. Layout only,
