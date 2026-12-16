@@ -22,7 +22,7 @@ from src.planNexe2 import create_planning_graph
 import sys
 import sys
 import time
-from src.utils import load_config, save_graph_to_file,initialize_database
+from src.utils import load_config, save_graph_to_file,initialize_database, build_checkpoint_serde
 from src.myCANVAS import CANVAS
 from src.history_log import write_history
 from src.explog_mode_guard import check_or_record_explog_mode, refuse_overwrite_of_production_run
@@ -763,21 +763,10 @@ You have a maximum of 1 hours to complete the entire study and make your final r
         write_history(f"=== Session started at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n\n")
         
               
-        try:
-            # Allow our own classes (artifacts, plan steps, tool arg models)
-            # to round-trip through checkpoint deserialization without the
-            # "unregistered type ... will be blocked" path in newer langgraph.
-            serde = JsonPlusSerializer(
-                pickle_fallback=True,
-                allowed_msgpack_modules=[
-                    ("src.myCANVAS",),
-                    ("src.planNexe2",),
-                    ("src.tools",),
-                ],
-            )
-        except TypeError:
-            # older langgraph-checkpoint without allowed_msgpack_modules
-            serde = JsonPlusSerializer(pickle_fallback=True)
+        # Shared with el9_dryrun.py, so the dry run cannot pass while this is
+        # broken. See src/utils.py for why the classes are named one by one, and
+        # for the old-langgraph fallback this used to handle here.
+        serde = build_checkpoint_serde()
         db_path = f"{WORKING_DIRECTORY}/checkpoints.sqlite"
         checkpointer = SqliteSaver(sqlite3.connect(db_path, check_same_thread=False), serde=serde)
         # WAL: concurrent-friendly journaling; the live db size is then

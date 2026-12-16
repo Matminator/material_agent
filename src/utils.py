@@ -507,3 +507,36 @@ def is_floatable(x):
         return True
     except:
         return False
+
+
+def build_checkpoint_serde():
+    """The run's checkpoint serializer, in ONE place.
+
+    invoke.py and el9_migration/el9_dryrun.py both call this. They used to hold
+    separate copies, and the dry run kept passing while invoke.py's allowlist was
+    broken -- the copy is what made that check worthless.
+
+    Our classes are named individually, and as class objects: newer
+    langgraph-checkpoint matches (module, name) pairs, so a bare
+    ("src.planNexe2",) allows nothing and these come back as plain dicts, which
+    breaks the first step.step. Nested models (Plan, Advance, Repeat, Response)
+    serialize as data inside Act, so they need no entry of their own.
+    """
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+    # Imported here, not at module scope: src.tools does `from src.utils import *`,
+    # so utils loads before planNexe2 and a top-level import would be circular.
+    from src.planNexe2 import myStep, myPastStep, Act, wokerResponse, BossReview
+    try:
+        return JsonPlusSerializer(
+            pickle_fallback=True,
+            allowed_msgpack_modules=[
+                myStep,
+                myPastStep,
+                Act,
+                wokerResponse,
+                BossReview,
+            ],
+        )
+    except TypeError:
+        # older langgraph-checkpoint without allowed_msgpack_modules
+        return JsonPlusSerializer(pickle_fallback=True)

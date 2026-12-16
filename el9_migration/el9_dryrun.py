@@ -1,8 +1,11 @@
 """EL9 dry run: exercise every load path invoke.py uses, READ-ONLY.
 
-Run with cwd = project root:
+Run with cwd = project root, on the venv the DRIVER uses:
     cd .../material_agent
-    ./venv_el9/bin/python3 /path/to/el9_dryrun.py
+    ./venv_driver2/bin/python3 el9_migration/el9_dryrun.py
+
+The interpreter you run it with IS the thing under test -- running it on one
+venv proves nothing about another, and the verdict names whichever it was.
 
 Mutates nothing: pickles are opened for reading, both SQLite databases are
 opened through mode=ro URIs, and no init/reconcile function is called.
@@ -10,12 +13,15 @@ opened through mode=ro URIs, and no init/reconcile function is called.
 Two fidelity details, both learned the hard way:
   * sys.path[0] is the SCRIPT's directory, not the cwd, so the project root is
     inserted explicitly or `import src.*` fails.
-  * the checkpoint serde must match invoke.py:769-780 exactly -- the rows are
+  * the checkpoint serde is IMPORTED from src/utils.py, not copied. It used to
+    be a copy, and step 7 passed for weeks while invoke.py's allowlist was
+    broken, because the copy was the thing being tested. The rows are partly
     pickle-typed, so a default JsonPlusSerializer raises
     NotImplementedError("Unknown serialization type: pickle").
 """
 import os
 import pickle
+import re
 import sqlite3
 import sys
 import time
@@ -67,20 +73,40 @@ def step(name):
     return deco
 
 
+_PLANNEXE = re.compile(rb"src\.planNexe2")
+
+
+def _walk(obj, depth=0):
+    """Every object in a restored tree, so a class is found wherever it sits."""
+    if depth > 12:
+        return
+    yield obj
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from _walk(v, depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _walk(v, depth + 1)
+
+
+def _real_planNexe2_objects(obj):
+    """Count restored objects that are genuinely our pydantic classes."""
+    n = 0
+    for node in _walk(obj):
+        cls = type(node)
+        if cls.__module__.endswith("planNexe2") and hasattr(cls, "model_fields"):
+            n += 1
+    return n
+
+
 def build_serde():
-    """Exactly invoke.py:769-780."""
-    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-    try:
-        return JsonPlusSerializer(
-            pickle_fallback=True,
-            allowed_msgpack_modules=[
-                ("src.myCANVAS",),
-                ("src.planNexe2",),
-                ("src.tools",),
-            ],
-        )
-    except TypeError:
-        return JsonPlusSerializer(pickle_fallback=True)
+    """The serde invoke.py actually uses -- imported, not copied.
+
+    This was a copy, and it is why step 7 passed for weeks while invoke.py's
+    allowlist was wrong: the copy was the thing being tested.
+    """
+    from src.utils import build_checkpoint_serde
+    return build_checkpoint_serde()
 
 
 print("python  :", sys.version.replace("\n", " "))
@@ -170,12 +196,53 @@ def _():
             return (f"{n} rows; serde built and loaded, but no head for "
                     f"ns='' on thread {thread_id!r}")
         ch = tup.checkpoint
-        keys = sorted(ch.get("channel_values", {}).keys())
+        cv = ch.get("channel_values", {})
+        keys = sorted(cv.keys())
         step_no = tup.metadata.get("step") if tup.metadata else None
         nxt = getattr(tup, "pending_writes", None)
+
+        # "It loaded" is NOT the test, and nor is the HEAD's plan/past_steps:
+        # those channels are PICKLE-typed here, and the allowlist only gates
+        # msgpack, so they restore correctly even when it is broken.
+        #
+        # The rows that actually break are msgpack: myStep/myPastStep in
+        # `writes` (replayed as pending writes on resume) and Act/wokerResponse
+        # in the inner-agent namespaces (read on every supervisor/worker step).
+        #
+        # The invariant: a blob that CONTAINS a src.planNexe2 constructor must
+        # restore at least one real src.planNexe2 object. A broken allowlist
+        # returns plain dicts, so the count comes back zero.
+        checked = []
+        for table, blobcol in (("writes", "value"), ("checkpoints", "checkpoint")):
+            scanned = restored = blank = 0
+            for t, blob in con.execute(
+                    f"SELECT type, {blobcol} FROM {table} "
+                    f"WHERE type = 'msgpack' ORDER BY rowid DESC LIMIT 4000"):
+                if not isinstance(blob, (bytes, bytearray)):
+                    continue
+                if not _PLANNEXE.search(blob):
+                    continue
+                got = _real_planNexe2_objects(serde.loads_typed((t, bytes(blob))))
+                scanned += 1
+                restored += got
+                blank += (got == 0)
+                if scanned >= 60:
+                    break
+            if scanned == 0:
+                checked.append(f"{table}: no msgpack rows with our classes")
+            elif blank:
+                raise AssertionError(
+                    f"{table}: {blank} of {scanned} msgpack rows hold a "
+                    f"src.planNexe2 constructor but restored NO real object -- "
+                    f"the checkpoint allowlist is not matching, and the driver "
+                    f"will get plain dicts and die on the first attribute read")
+            else:
+                checked.append(f"{table}: {scanned} rows -> {restored} objects, 0 blank")
+
         return (f"{n} rows; HEAD DESERIALIZED ok, step={step_no}, "
                 f"{len(keys)} channels {keys[:6]}, "
-                f"pending_writes={0 if not nxt else len(nxt)}")
+                f"pending_writes={0 if not nxt else len(nxt)}; "
+                + "; ".join(checked))
     finally:
         con.close()
 
@@ -185,6 +252,10 @@ ok = sum(1 for _, p, _ in results if p)
 for name, passed, _ in results:
     print(f"  {'PASS' if passed else 'FAIL'}  {name}")
 print(f"\n{ok}/{len(results)} passed")
-print("VERDICT:", f"SAFE to start on venv_driver (run dir: {RUN})"
+# The venv is read off the running interpreter, never hardcoded: the name was
+# wrong the moment the driver moved to venv_driver2, and a verdict that names
+# the wrong environment is worse than one that names none.
+_VENV = os.path.basename(os.path.dirname(os.path.dirname(sys.executable)))
+print("VERDICT:", f"SAFE to start on {_VENV} (run dir: {RUN})"
       if ok == len(results) else "DO NOT START -- see failures above")
 sys.exit(0 if ok == len(results) else 1)
