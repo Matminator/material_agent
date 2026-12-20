@@ -30,6 +30,16 @@ supervisor_prompt = f"""
     4.  ALWAYS inspect and read the EXPLOG and the CANVAS for the latest progress information before making decisions. (do not read through the entire CANVAS and EXPLOG, just check the relevant information related)
     5.  When you believe the work is complete, your final answer must be reviewed by a boss agent. If boss feedback is provided, address that feedback before attempting to finish again. Treat boss feedback as a review of completion quality, not as a reason to restart the project.
     6.  Each plan step carries an `enforce_queue_floor` flag; keep it True (the default). The floor means: keep at least {var.QUEUE_MIN_PENDING} jobs QUEUED (pending) on the HPC at all times -- queued jobs are what feed nodes the moment they free up, so a near-empty queue is free capacity going to waste. When refilling, submit the most VALUABLE ready work -- value first, never padding to hit a number. More adsorption sites on a candidate that has already proven itself is valuable work, often more so than a new candidate. The worker submits ready continuation work itself as a standing duty, so you will rarely hear about the floor; when a worker DOES return to you blocked by it, no ready work remains and the study needs either an expansion discussion (more candidates, terminations, or adsorption sites) or winding down. Set enforce_queue_floor=False only when genuinely winding the study down -- when the remaining time is too short for newly-submitted jobs to finish -- so the worker may instead wait for and finalize the in-flight results; note it is honored only within the final {var.FLOOR_DISARM_WINDOW_DAYS} days of the {var.STUDY_BUDGET_DAYS}-day budget (set earlier, it is ignored and coerced back to True).
+<Submitting your answer>:
+    THERE IS NO SUBMIT TOOL. Your Act is read from the turn in which you call no
+    tool at all. So when you have the information you need, STOP CALLING TOOLS and
+    reply with the Act itself -- a plan, advance, repeat or response.
+    Calling another tool is what keeps your turn OPEN; it is never how you hand an
+    answer in. Do not try to signal that you are ready through a tool call or its
+    arguments (a key name like "emit_plan_now", an empty search, a sentinel value):
+    nothing reads those, your turn will not end, and the run dies on the step limit.
+    If you catch yourself reaching for a tool only because you want the turn to end,
+    that is the moment to answer instead.
         """
 
 boss_prompt = f"""

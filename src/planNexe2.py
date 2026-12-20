@@ -9,6 +9,7 @@ from langchain.agents import create_agent, AgentState
 
 import copy
 from langgraph.types import Command
+from langgraph.errors import GraphRecursionError
 try:
     from typing import NotRequired
 except ImportError:  # python < 3.11
@@ -403,6 +404,51 @@ class StateSyncMiddleware(AgentMiddleware):
             return result
         update["messages"] = [result]
         return Command(update=update)
+
+class BoundTurnMiddleware(AgentMiddleware):
+    """Make the supervisor's stop condition REACHABLE.
+
+    With ProviderStrategy the agent loop ends only when the model returns a
+    message with NO tool calls; nothing else is a stop condition. On 2026-12-20
+    the supervisor made 480 tool calls in one turn and never answered -- 245 of
+    them `inspect_my_canvas(contains="emit_plan_now_<n>")`, the model trying to
+    say it was ready through the only free-text field it had -- and the run died
+    on the 1000-step recursion limit. The schema was never at fault: zero schema
+    retries fired, because an Act was never submitted. The run before it died the
+    same way at the context limit instead.
+
+    At LIMIT, take the tools away. With no tools bound a tool call is impossible,
+    so create_agent must take the parse branch and the model must emit its Act.
+    That doubles as a diagnostic: if it STILL cannot produce a valid Act with zero
+    tools bound, the fault is in how the schema reaches the API, not in the
+    model's judgement.
+
+    Deliberately ONE mechanism and no prompt rewriting. An earlier draft appended
+    a nudge to `system_message` each turn; that changes the cached prefix on every
+    call, so it would invalidate the prompt cache for the whole conversation. How
+    to submit is stated once, statically, in supervisor_prompt instead.
+    """
+
+    # 60, not 40: the 2026-12-18 supervisor turn legitimately used 54 tool calls
+    # (6 inspect + 8 read_my_canvas + 40 query_explog) before it died of something
+    # else, so a bound at 40 would cut a plausible turn short. The runaway was 480.
+    LIMIT = 60
+
+    def _apply(self, request):
+        n = sum(1 for m in request.state.get("messages", []) or []
+                if isinstance(m, AIMessage) and getattr(m, "tool_calls", None))
+        if n >= self.LIMIT and request.tools:
+            print(f"[turn bound] {n} tool calls in this turn -- unbinding tools so "
+                  f"the only possible output is the Act.")
+            # override() RETURNS a new request; assigning request.tools does nothing.
+            return request.override(tools=[])
+        return request
+
+    def wrap_model_call(self, request, handler):
+        return handler(self._apply(request))
+
+    async def awrap_model_call(self, request, handler):
+        return await handler(self._apply(request))
 
 class DisableParallelToolCallsMiddleware(AgentMiddleware):
     
@@ -950,16 +996,38 @@ def supervisor_chain_node(state, config, agent=None, name=None):
                 "variant's own fields."
             )
             continue
+        except GraphRecursionError as e:
+            # The turn never ended: the model kept calling tools instead of
+            # answering. This used to land in the clause below and be printed as
+            # "structured output failures", which sent two investigations to the
+            # structured-output layer -- the one part that was working.
+            print(f"[turn did not end, {sup_good_patient} retries left] {e}")
+            supervisorMessage = supervisorMessage + (
+                "\n\nWARNING: your last turn hit the step limit without answering. "
+                "There is NO submit tool. Reply with your Act and NO tool call."
+            )
+            continue
         except Exception as e:
-            # NOT a schema failure: transient API errors (529 after the SDK's own
-            # max_retries=2), _stream_agent's exhausted-namespace RuntimeError, etc.
-            # These still end the run. Known gap, deliberately left: a bounded
-            # retry-with-backoff here, and at the boss and worker call sites that
-            # have no guard at all, is a separate change.
-            print(f"Supervisor halted: structured output failures: {e}")
+            # NOT a schema failure and NOT a runaway turn: transient API errors
+            # (529 after the SDK's own max_retries=2), _stream_agent's
+            # exhausted-namespace RuntimeError, etc. These still end the run.
+            # Known gap, deliberately left: a bounded retry-with-backoff here, and
+            # at the boss and worker call sites that have no guard at all.
+            print(f"Supervisor halted: {type(e).__name__}: {e}")
             exit()
 
     
+        if 'structured_response' not in agent_response:
+            # Reachable now that BoundTurnMiddleware can end a turn by unbinding
+            # tools: the model may stop WITHOUT the parse succeeding. This line
+            # sits outside the try above, so a bare KeyError here would escape the
+            # node and kill the run with a traceback.
+            print(f"[no structured_response, {sup_good_patient} retries left]")
+            supervisorMessage = supervisorMessage + (
+                "\n\nWARNING: your last turn ended without an Act. Reply with the "
+                "Act itself -- `action` holding a plan, advance, repeat or response."
+            )
+            continue
         agent_response = agent_response['structured_response']
         sup_good = True
         if isinstance(agent_response.action, Plan):
@@ -1543,7 +1611,10 @@ def create_planning_graph(config: dict) -> StateGraph:
         # ToolStrategy gave this agent is gone. It is replaced OUTSIDE the agent,
         # by the StructuredOutputError clause in the sup_good loop below.
         response_format=ProviderStrategy(Act),
-        middleware=[StateSyncMiddleware(), DisableParallelToolCallsMiddleware(), handle_tool_errors]  # Middleware to handle tool errors and cap structured output retries
+        # BoundTurnMiddleware is FIRST: it must see the request before anything
+        # else rewrites it, and it is the only thing guaranteeing this agent's
+        # turn can end at all. See its docstring for the run it was written for.
+        middleware=[BoundTurnMiddleware(), StateSyncMiddleware(), DisableParallelToolCallsMiddleware(), handle_tool_errors]
     )
     
     # supervisor_agent = create_react_agent(llm, tools=supervisor_tools,
