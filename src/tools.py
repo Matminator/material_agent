@@ -2044,16 +2044,15 @@ def math_expression_tool(
         return f"Failed to evaluate expression: {e}"
 
 @tool
-def inspect_my_canvas(contains: Annotated[str, "optional substring filter"] = ""):
-    """Inspect the working canvas. Returns a GROUPED overview of key-name
-    patterns with counts, NOT every key: the raw list of 5000+ keys cost
-    ~148k tokens and overflowed the context window. Pass `contains` to search.
+def inspect_my_canvas(contains: Annotated[str, "plain case-insensitive substring of the key NAME, not a regex; empty gives the overview"] = ""):
+    """List what is on the canvas: repeating key-name patterns with counts, then
+    the one-off keys. Output is capped, so pass `contains` to search by name.
     """
     _ = CANVAS.register_tool_output(
         tool_name="inspect_my_canvas",
         args={"contains": contains},
         value="",
-        description=f"Inspecting the working canvas to get available keys.",
+        description=f"Inspecting the canvas (contains={contains!r}).",
         parent_result_ids=[],
         metadata={},
     )
@@ -2669,7 +2668,7 @@ def search_artifacts(
         return (
             "Empty search rejected. Supply at least one of `query` "
             "(broad search) or `filters` (per-category structured "
-            "search). Use `inspect_my_canvas` to browse CANVAS keys, "
+            "search). Use `inspect_my_canvas(contains=...)` to find CANVAS keys, "
             "or `list_referenceable_inputs` to enumerate a specific "
             "artifact's input parameters."
         )

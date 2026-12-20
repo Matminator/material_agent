@@ -1,6 +1,6 @@
 DFT_Agent:
   "math_expression_tool": "Evaluate a math expression on arbitrary input floats.\nInputs are mapped by order to x0, x1, x2, ..."
-  "inspect_my_canvas": "Inspect the working canvas to get available keys"
+  "inspect_my_canvas": "List canvas key-name patterns with counts, then one-off keys; output is capped, pass contains= to search by name"
   "read_my_canvas": "Read a value from the working canvas"
   "write_my_canvas": "Write a value to the working canvas. If the key already exists, it will not overwrite unless specified."
   "extract_numeric_from_tool_output": "Verify that a numeric value was explicitly present in the raw output of a prior tool call,\nthen register it as a trusted numeric artifact and return a result_id.\n\nArgs:\n    source_tool_call_id: The tool_call_id of the previously executed text-returning tool.\n    value: The numeric value the agent wants to extract.\n    evidence_snippet: An substring from the tool output that contains the number. \n                      To avoid ambiguate when the same number may appear multiple times.\n    description: A brief description of what this number represents. You must clarify the unit of the number in this description. \n                 e.g. 'the adsorption energy in eV', 'the length of the cell in Angstrom', etc.\n\nReturns:\n    str: A message indicating the result of the extraction and verification process."
@@ -20,7 +20,7 @@ DFT_Agent:
   "add_resource_suggestion": "    After agent generate resource suggestions and submission script based on the DFT input file, add it to the json file \"resource_suggestions.json\" in the WORKING_DIRECTORY.\n    output filename must be <full input filename with extension>.<output_file_type>, \n    For example: {\"input1.pwi\": {\"nnodes\": 2, \"ntasks\": 4, \"runtime\": 60, \"submissionScript\": \"\nspack load quantum-espresso@7.2\n \n echo \"Job started on `hostname` at `date`\"\n \n mpirun pw.x -i input1.pwi > input1.pwi.pwo\n \n echo \" \"\n echo \"Job Ended at `date`\"\n    \", \"outputFilename\": \"input1.pwi.pwo\"}, \"gpawScript.py\": {\"nnodes\": 1, \"ntasks\": 1, \"runtime\": 30, \"submissionScript\": \"\necho \"Job started on `hostname` at `date`\"\n \n export GPAW_SETUP_PATH=/path/to/gpaw-setups-24.11.0\n spack load py-gpaw\n \n python gpawScript.py\n echo \" \"\n echo \"Job Ended at `date`\"\n     \", \"outputFilename\": \"\"}}\n    "
   "read_energy_from_output": "Read the total energy from the output file in job list and return it in a string"
 HPC_Agent:
-  "inspect_my_canvas": "Inspect the working canvas to get available keys"
+  "inspect_my_canvas": "List canvas key-name patterns with counts, then one-off keys; output is capped, pass contains= to search by name"
   "read_my_canvas": "Read a value from the working canvas"
   "write_my_canvas": "Write a value to the working canvas. If the key already exists, it will not overwrite unless specified."
   "submit_and_monitor_job": "Submit jobs in the job list to supercomputer, return the location of the output file once the job is done. Do not call this tool until you added the resource suggestion."
