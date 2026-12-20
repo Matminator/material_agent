@@ -1,33 +1,36 @@
-"""The supervisor's turn must be able to END.
+"""The supervisor's turn must be able to END -- without breaking the request.
 
 With ProviderStrategy, create_agent stops only when the model returns no tool
-calls. Nothing else is a stop condition, so a model that keeps calling tools
-runs until the recursion limit and the run dies. That happened on 2026-12-20:
-480 tool calls in one turn, 245 of them carrying the argument
-`emit_plan_now_<n>` -- the model trying to announce it was ready through the
-only free-text field it had.
+calls. Nothing else is a stop condition, so a model that keeps calling tools runs
+until the recursion limit and the run dies. That happened on 2026-12-20: 480 tool
+calls in one turn, 245 carrying the argument `emit_plan_now_<n>` -- the model
+trying to announce it was ready through the only free-text field it had.
 
-BoundTurnMiddleware removes the tools once a turn gets long, which makes a tool
-call impossible and forces the Act out. These tests pin the behaviour and the
-ModelRequest API it depends on (`state`, `tools`, and `override` returning a NEW
-request rather than mutating in place -- both of which were wrong in the first
-draft of the middleware).
+BoundTurnMiddleware forbids tool USE once a turn gets long, which makes a tool
+call impossible and forces the Act out.
+
+The mechanism matters as much as the threshold. The first draft used
+`override(tools=[])`; changing `tools` invalidates every thinking block already
+in the conversation (tools precede all of it in the compared prefix), and on
+Sonnet 5.5 a failed prefix check is a possible 400 -- which would have traded a
+turn-480 death for a turn-60 death. `tool_choice` is not part of the prefix, so
+these tests pin BOTH that tool use is forbidden AND that `tools` is untouched.
 """
 import pytest
 from langchain.agents.middleware import ModelRequest
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 
-from src.planNexe2 import BoundTurnMiddleware
+from src.planNexe2 import BoundTurnMiddleware, DisableParallelToolCallsMiddleware
 
 
 @tool
 def _dummy(x: str) -> str:
-    """A tool to be unbound."""
+    """A tool that must survive the bound."""
     return x
 
 
-def _request(n_turns, tools=None):
+def _request(n_turns, settings=None):
     msgs = []
     for i in range(n_turns):
         msgs.append(AIMessage(content="", tool_calls=[
@@ -35,58 +38,101 @@ def _request(n_turns, tools=None):
         msgs.append(ToolMessage(content="ok", tool_call_id=f"t{i}"))
     return ModelRequest(
         model=None, messages=msgs, system_message=None, tool_choice=None,
-        tools=[_dummy] if tools is None else tools, response_format=None,
-        state={"messages": msgs}, runtime=None, model_settings={},
+        tools=[_dummy], response_format=None, state={"messages": msgs},
+        runtime=None, model_settings=dict(settings or {}),
     )
 
 
-def _tools_seen(request):
-    seen = {}
-    BoundTurnMiddleware().wrap_model_call(request, lambda r: seen.setdefault("n", len(r.tools)))
-    return seen["n"]
+def _seen(request, with_chain=True):
+    """What the model layer actually receives."""
+    out = {}
+
+    def inner(r):
+        out["tools"] = len(r.tools)
+        out["settings"] = dict(r.model_settings or {})
+        return "RESP"
+
+    if with_chain:
+        # Real order: DisableParallelToolCalls outer, BoundTurn innermost.
+        DisableParallelToolCallsMiddleware().wrap_model_call(
+            request, lambda r: BoundTurnMiddleware().wrap_model_call(r, inner))
+    else:
+        BoundTurnMiddleware().wrap_model_call(request, inner)
+    return out
 
 
 @pytest.mark.parametrize("n", [0, 1, 10, BoundTurnMiddleware.LIMIT - 1])
-def test_short_turns_keep_their_tools(n):
-    assert _tools_seen(_request(n)) == 1
+def test_short_turns_are_untouched(n):
+    s = _seen(_request(n))
+    assert s["tools"] == 1
+    assert s["settings"].get("tool_choice") is None
 
 
 @pytest.mark.parametrize("n", [BoundTurnMiddleware.LIMIT,
                                BoundTurnMiddleware.LIMIT + 1, 200, 480])
-def test_long_turns_lose_their_tools(n):
-    """With no tools bound, output.tool_calls is necessarily empty, so the
-    agent loop must take the parse branch and emit the Act."""
-    assert _tools_seen(_request(n)) == 0
+def test_long_turns_forbid_tool_use(n):
+    assert _seen(_request(n))["settings"]["tool_choice"] == {"type": "none"}
 
 
-def test_limit_leaves_room_for_a_legitimate_turn():
-    """The 2026-12-18 supervisor turn used 54 tool calls before dying of
-    something else. A bound at or below that would cut a plausible turn short."""
-    assert BoundTurnMiddleware.LIMIT > 54
+@pytest.mark.parametrize("n", [BoundTurnMiddleware.LIMIT, 480])
+def test_tools_are_never_removed(n):
+    """Removing tools invalidates the turn's thinking blocks -> possible 400.
+    https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions
+    """
+    assert _seen(_request(n))["tools"] == 1
+
+
+@pytest.mark.parametrize("n", [BoundTurnMiddleware.LIMIT, 480])
+def test_parallel_tool_calls_is_dropped(n):
+    """ChatAnthropic folds parallel_tool_calls into tool_choice, but
+    ToolChoiceNoneParam declares only `type`, so the merge would be malformed."""
+    s = _seen(_request(n))["settings"]
+    assert "parallel_tool_calls" not in s
+    assert "disable_parallel_tool_use" not in str(s["tool_choice"])
+
+
+def test_reapplying_stays_well_formed():
+    """No 'already set' shortcut: an early return would skip the
+    parallel_tool_calls strip and emit the malformed combination."""
+    s = _seen(_request(BoundTurnMiddleware.LIMIT,
+                       {"tool_choice": {"type": "none"}}))["settings"]
+    assert s["tool_choice"] == {"type": "none"}
+    assert "parallel_tool_calls" not in s
+
+
+def test_limit_clears_the_largest_healthy_turn():
+    """Largest healthy supervisor turn observed in the live run dir is ~29 tool
+    calls (60 checkpoints); the runaway was ~480."""
+    assert BoundTurnMiddleware.LIMIT > 29
 
 
 def test_only_tool_calling_ai_messages_are_counted():
-    """Plain AI messages are not turns-with-tools; counting them would trip the
-    bound early on a conversation that is merely long."""
     msgs = [AIMessage(content="thinking out loud") for _ in range(200)]
     req = _request(0).override(state={"messages": msgs}, messages=msgs)
-    assert _tools_seen(req) == 1
+    assert _seen(req)["settings"].get("tool_choice") is None
 
 
 @pytest.mark.parametrize("state", [{}, {"messages": None}, {"messages": []}])
 def test_degenerate_state_does_not_raise(state):
-    assert _tools_seen(_request(0).override(state=state)) == 1
+    assert _seen(_request(0).override(state=state))["tools"] == 1
 
 
 def test_override_returns_a_new_request_not_a_mutation():
     """The first draft assigned request.tools, which silently did nothing."""
     req = _request(BoundTurnMiddleware.LIMIT)
-    BoundTurnMiddleware().wrap_model_call(req, lambda r: None)
-    assert len(req.tools) == 1, "the original request must be untouched"
+    _seen(req, with_chain=False)
+    assert req.model_settings == {}, "the original request must be untouched"
+
+
+def test_tool_choice_goes_through_model_settings():
+    """factory.py's ProviderStrategy branch calls
+    bind_tools(final_tools, **model_settings) and never passes
+    request.tool_choice, so setting that attribute would be a silent no-op."""
+    s = _seen(_request(BoundTurnMiddleware.LIMIT))
+    assert s["settings"]["tool_choice"] == {"type": "none"}
 
 
 def test_prompt_tells_the_supervisor_there_is_no_submit_tool():
-    """The root cause was that nothing said how to hand an answer in."""
     from src.prompt import supervisor_prompt
     low = supervisor_prompt.lower()
     assert "no submit tool" in low
