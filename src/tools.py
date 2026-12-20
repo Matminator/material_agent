@@ -2044,20 +2044,21 @@ def math_expression_tool(
         return f"Failed to evaluate expression: {e}"
 
 @tool
-def inspect_my_canvas():
-    """Inspect the working canvas to get available keys"""
-    # get all keys in myCANVAS and return them as a list [key1, key2, ...]
-    # print(CANVAS)
+def inspect_my_canvas(contains: Annotated[str, "optional substring filter"] = ""):
+    """Inspect the working canvas. Returns a GROUPED overview of key-name
+    patterns with counts, NOT every key: the raw list of 5000+ keys cost
+    ~148k tokens and overflowed the context window. Pass `contains` to search.
+    """
     _ = CANVAS.register_tool_output(
         tool_name="inspect_my_canvas",
-        args={},
+        args={"contains": contains},
         value="",
         description=f"Inspecting the working canvas to get available keys.",
         parent_result_ids=[],
         metadata={},
     )
-    
-    return CANVAS.inspect()
+
+    return CANVAS.inspect(contains=contains)
 
 @tool
 def read_my_canvas(key: Annotated[str, "key"]):

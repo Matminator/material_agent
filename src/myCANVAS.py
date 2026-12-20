@@ -1,6 +1,8 @@
 import math
 import os
 import pickle
+import re
+import difflib
 from src import var
 import time
 import uuid
@@ -241,13 +243,64 @@ class myCANVAS():
             print(f"Result ID: {result_id}, Tool Name: {artifact.tool_name}, Value: {artifact.value}")
         print("################### CANVAS END #####################")
     
-    def inspect(self):
-        return list(self.canvas.keys())
+    def inspect(self, contains: str = "", limit: int = 120, budget: int = 6000):
+        """A BOUNDED description of the keys -- never the raw list.
+
+        The raw list of 5267 keys is 251,371 chars, and its hash-like names
+        tokenize at ~1.7 chars/token, so one call cost ~148k tokens. Four of
+        them filled 60% of the 1M window and ended the run on 2026-12-19 with
+        `400 prompt is too long`. Grouping repeated name patterns answers the
+        same question in ~6k chars.
+        """
+        keys = list(self.canvas.keys())
+        if contains:
+            hits = [k for k in keys if contains.lower() in k.lower()]
+            out = [f"{len(hits)} of {len(keys)} CANVAS keys contain {contains!r}."]
+            out += ["  " + k for k in hits[:limit]]
+            if len(hits) > limit:
+                out.append(f"  ... and {len(hits)-limit} more; narrow `contains`.")
+            return self._cap("\n".join(out), budget)
+        fams = {}
+        for k in keys:
+            fam = re.sub(r"\d+", "<n>", re.sub(r"[0-9a-f]{8,}", "<id>", k))
+            fams.setdefault(fam, []).append(k)
+        grouped = sorted(((f, m) for f, m in fams.items() if len(m) > 1),
+                         key=lambda x: -len(x[1]))
+        singles = sorted(m[0] for f, m in fams.items() if len(m) == 1)
+        out = [f"CANVAS holds {len(keys)} keys, listed as name patterns, not one by one.",
+               "Search with inspect_my_canvas(contains='...'); read one with read_my_canvas(key).",
+               "", f"-- {len(grouped)} repeating patterns --"]
+        out += [f"  {len(m):5d}  {f}   newest: {max(m, key=self._natkey)}" for f, m in grouped]
+        out += ["", f"-- {len(singles)} one-off keys --"] + ["  " + x for x in singles[:limit]]
+        if len(singles) > limit:
+            out.append(f"  ... and {len(singles)-limit} more one-off keys (use `contains`).")
+        return self._cap("\n".join(out), budget)
+
+    @staticmethod
+    def _natkey(k):
+        return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", k)]
+
+    @staticmethod
+    def _cap(text, budget):
+        if len(text) <= budget:
+            return text
+        kept = []
+        for ln in text.splitlines():
+            if sum(len(x) + 1 for x in kept) + len(ln) > budget - 90:
+                break
+            kept.append(ln)
+        kept.append(f"... capped at {budget} chars; "
+                    f"{len(text.splitlines())-len(kept)} lines hidden. Use `contains`.")
+        return "\n".join(kept)
     
     def read(self, key):
         if len(self.canvas) == 0:
             return "Canvas is empty"
-        notFoundMsg = f"Key '{key}' not found. Please choose from {list(self.canvas.keys())}"
+        # NOT the whole key list: that is the same 251k-char payload as inspect().
+        close = difflib.get_close_matches(key, list(self.canvas.keys()), n=8, cutoff=0.5)
+        notFoundMsg = (f"Key '{key}' not found among {len(self.canvas)} keys."
+                       + (f" Closest: {close}." if close else "")
+                       + " Use inspect_my_canvas(contains='...') to search.")
         
         if key == "finished_job_list":
             # turn list into a dict where the key is the index and the value is the job name
