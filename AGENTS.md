@@ -23,6 +23,13 @@
   fix still reports 1200 and cannot raise it (`prlimit` needs CAP_SYS_RESOURCE,
   and `systemd-run --user` inherits the user manager's copy). If it prints 1200,
   log out and back in -- do not start the driver from that shell.
+- EVERY TOOL RESULT ENTERS THE AGENT'S CONTEXT, so an unbounded one can end the
+  run. `inspect_my_canvas` returned all 5,267 CANVAS keys (251,371 chars; the
+  hash-like names tokenize at ~1.7 chars/token, so ~148k tokens a call). Four
+  calls filled 60% of the 1M window and the fifth died with `400 prompt is too
+  long: 1,144,043 > 1,000,000`, 18 h into the 2026-12-18 run. A 400 is NOT
+  retryable -- the same prompt fails identically -- so it exits the run. When a
+  tool returns a collection, bound it: group, paginate or cap.
 - Before starting the driver, run from the repo root:
   `./venv_driver2/bin/python3 el9_migration/el9_dryrun.py`
   Read-only. It exercises every load path invoke.py uses against the live run

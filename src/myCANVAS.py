@@ -1,6 +1,8 @@
 import math
 import os
 import pickle
+import re
+import difflib
 from src import var
 import time
 import uuid
@@ -241,20 +243,74 @@ class myCANVAS():
             print(f"Result ID: {result_id}, Tool Name: {artifact.tool_name}, Value: {artifact.value}")
         print("################### CANVAS END #####################")
     
-    def inspect(self):
-        return list(self.canvas.keys())
-    
+    def inspect(self, contains: str = "", budget: int = 6000):
+        """A BOUNDED description of the keys -- never the raw list.
+
+        The raw list of 5267 keys is 251,371 chars, and the hash-like names
+        tokenize at ~1.7 chars/token, so one call cost ~148k tokens; four of
+        them ended the 2026-12-18 run with `400 prompt is too long`.
+        """
+        keys = [str(k) for k in self.canvas.keys()]
+        if contains:
+            hits = [k for k in keys if contains.lower() in k.lower()]
+            head = f"{len(hits)} of {len(keys)} CANVAS keys contain {contains!r}."
+            if not hits:
+                close = difflib.get_close_matches(contains, keys, n=8, cutoff=0.4)
+                return head + (f" Closest key names: {close}" if close else "")
+            return head + "\n" + self._section(
+                ["  " + k for k in hits], budget - len(head) - 120, "matching keys")
+        fams = {}
+        for k in keys:
+            fam = re.sub(r"\d+", "<n>", re.sub(r"[0-9a-f]{8,}", "<id>", k))
+            fams.setdefault(fam, []).append(k)
+        grouped = sorted(((f, m) for f, m in fams.items() if len(m) > 1),
+                         key=lambda x: -len(x[1]))
+        singles = [m[0] for m in fams.values() if len(m) == 1]
+        head = (f"CANVAS holds {len(keys)} keys: {len(grouped)} repeating name patterns "
+                f"and {len(singles)} one-off keys. Search with "
+                f"inspect_my_canvas(contains='...'); read one with read_my_canvas(key).")
+        # Each section gets its OWN slice of the budget. Sharing one budget let the
+        # pattern list eat all 6000 chars, so the one-off keys -- the ones whose
+        # exact spelling cannot be guessed -- never appeared at all.
+        # `m[-1]` is the newest: dict preserves insertion order and write() appends.
+        g = self._section([f"  {len(m):5d}  {f}   newest: {m[-1]}" for f, m in grouped],
+                          budget // 3, "repeating patterns")
+        s = self._section(["  " + x for x in singles],
+                          budget - len(head) - len(g) - 120, "one-off keys")
+        return f"{head}\n\n{g}\n\n{s}"
+
+    @staticmethod
+    def _section(lines, budget, label):
+        kept, used = [], 0
+        for ln in lines:
+            if used + len(ln) + 1 > max(budget, 0):
+                break
+            kept.append(ln)
+            used += len(ln) + 1
+        out = [f"-- {len(lines)} {label}, showing {len(kept)} --"] + kept
+        if len(kept) < len(lines):
+            out.append(f"  ... {len(lines) - len(kept)} more hidden; "
+                       f"use `contains` to search by name.")
+        return "\n".join(out)
+
     def read(self, key):
         if len(self.canvas) == 0:
             return "Canvas is empty"
-        notFoundMsg = f"Key '{key}' not found. Please choose from {list(self.canvas.keys())}"
-        
-        if key == "finished_job_list":
+
+        if key == "finished_job_list" and key in self.canvas:
             # turn list into a dict where the key is the index and the value is the job name
             returning_finished_job_list = {i: job for i, job in enumerate(self.canvas[key])}
             return repr(returning_finished_job_list)
-        
-        return self.canvas.get(key, notFoundMsg)
+
+        if key in self.canvas:
+            return self.canvas[key]
+
+        # Built ONLY on a miss. As the default argument of .get() this ran on every
+        # successful read too, and difflib over 5267 keys costs up to 650 ms.
+        close = difflib.get_close_matches(key, list(self.canvas.keys()), n=8, cutoff=0.5)
+        return (f"Key '{key}' not found among {len(self.canvas)} keys."
+                + (f" Closest: {close}." if close else "")
+                + " Use inspect_my_canvas(contains='...') to search.")
         
     def write(self, key, value, overwrite=False):
         writeDir = os.path.join(self.working_directory, 'canvas.pickle')

@@ -387,7 +387,7 @@ def fold_digests(digests: Sequence[str], *, cap: int = DIGEST_BLOCK_CHAR_CAP) ->
     hi = max((r[1] for r in ranges), default=0)
     merged = (
         f"{_digest_head(lo, hi)} earlier work, already compacted across {len(old)} "
-        f"report(s). Detail is on CANVAS -- inspect_my_canvas lists the report and "
-        f"raw-step keys."
+        f"report(s). Detail is on CANVAS -- inspect_my_canvas(contains='Report') "
+        f"finds the report keys, and contains='step_' the raw-step keys."
     )
     return [merged] + list(keep)
