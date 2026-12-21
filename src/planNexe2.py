@@ -9,6 +9,8 @@ from langchain.agents import create_agent, AgentState
 
 import copy
 from langgraph.types import Command
+from langgraph.errors import GraphRecursionError
+from langchain_core.exceptions import ContextOverflowError, ModelInvalidRequestError
 try:
     from typing import NotRequired
 except ImportError:  # python < 3.11
@@ -403,6 +405,84 @@ class StateSyncMiddleware(AgentMiddleware):
             return result
         update["messages"] = [result]
         return Command(update=update)
+
+class BoundTurnMiddleware(AgentMiddleware):
+    """Make the supervisor's stop condition REACHABLE.
+
+    With ProviderStrategy the agent loop ends only when the model returns a
+    message with NO tool calls; nothing else is a stop condition. On 2026-12-20
+    the supervisor made 480 tool calls in one turn and never answered -- 245 of
+    them `inspect_my_canvas(contains="emit_plan_now_<n>")`, the model trying to
+    say it was ready through the only free-text field it had -- and the run died
+    on the 1000-step recursion limit. Zero schema retries fired: the Act was
+    never submitted, so the schema was never at fault.
+
+    At LIMIT, FORBID tool use for the rest of the turn. With tool use off the
+    model cannot emit a tool call, so create_agent takes the parse branch and the
+    Act must come out. That doubles as a diagnostic: if it STILL cannot produce
+    a valid Act, the fault is in how the schema reaches the API, not in the
+    model's judgement.
+
+    WHY tool_choice AND NOT tools=[]. An earlier version of this returned
+    `request.override(tools=[])`. That is the one operation Anthropic documents
+    as breaking the conversation: `tools` precedes all thinking in the prefix, so
+    adding/changing/REMOVING a tool invalidates every thinking block already in
+    the turn, and on Sonnet 5.5 a failed prefix check is a possible 400 (we do not
+    set prefix_mismatch_behavior, so we get the model default). The supervisor's
+    history does carry signed thinking blocks -- see the note at the supervisor
+    create_agent call. `tool_choice` is NOT part of the compared prefix, and
+    "set tool_choice to none and keep tools as it was" is the documented way to
+    turn tools off for one request. It is also not a FORCED choice, so it does
+    not hit the Sonnet 5.5 400 on tool_choice any/tool that moved this project
+    off ToolStrategy in the first place.
+    https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions
+    """
+
+    # 25, measured over all 531 Supervisor namespaces in this run dir:
+    #   largest turn that ENDED NORMALLY   ~7 tool calls (15 checkpoints; p99 13)
+    #   2026-12-19 death                    29 tool calls (context overflow, 1.14M tok)
+    #   2026-12-20 death                   500 tool calls (recursion limit)
+    # So 25 is ~3.5x the worst healthy turn and fires BELOW the 12-19 overflow.
+    # An earlier draft said 60 "to clear the 54-call turn of 2026-12-18". Both
+    # halves were wrong: that turn made 29 supervisor calls, not 54 (the 54 added
+    # up query_explog across ALL agents -- 27 of them were the OER worker), and it
+    # did not end normally, it is the 12-19 death. 60 would have fired on neither
+    # failure. Mostly a runaway bound now: the per-call cost that caused the 12-19
+    # overflow was inspect_my_canvas at ~148k tokens, since bounded.
+    LIMIT = 25
+    NO_TOOLS = {"type": "none"}
+
+    def _apply(self, request):
+        n = sum(1 for m in request.state.get("messages", []) or []
+                if isinstance(m, AIMessage) and getattr(m, "tool_calls", None))
+        settings = request.model_settings or {}
+        # No "already set" shortcut: an early return here would skip the
+        # parallel_tool_calls strip below and emit exactly the malformed
+        # {"type":"none","disable_parallel_tool_use":...} this guards against.
+        # Rebuilding unconditionally past LIMIT is idempotent and always correct.
+        if n < self.LIMIT:
+            return request
+        print(f"[turn bound] {n} tool calls in this turn -- forbidding tool use so "
+              f"the only possible output is the Act.")
+        # parallel_tool_calls MUST go: ChatAnthropic turns it into
+        # tool_choice={"type":"auto","disable_parallel_tool_use":...}, and
+        # ToolChoiceNoneParam declares ONLY `type`, so the merged dict would be
+        # malformed. With tool use forbidden there is nothing to parallelise.
+        # This must also be the INNERMOST middleware (LAST in the list) so it runs
+        # after DisableParallelToolCallsMiddleware has had its say.
+        settings = {k: v for k, v in settings.items() if k != "parallel_tool_calls"}
+        settings["tool_choice"] = self.NO_TOOLS
+        # Goes through model_settings, not request.tool_choice: factory.py's
+        # ProviderStrategy branch calls bind_tools(final_tools, **model_settings)
+        # and never passes request.tool_choice, so overriding that is a silent
+        # no-op -- the same class of bug as assigning request.tools.
+        return request.override(model_settings=settings)
+
+    def wrap_model_call(self, request, handler):
+        return handler(self._apply(request))
+
+    async def awrap_model_call(self, request, handler):
+        return await handler(self._apply(request))
 
 class DisableParallelToolCallsMiddleware(AgentMiddleware):
     
@@ -950,16 +1030,58 @@ def supervisor_chain_node(state, config, agent=None, name=None):
                 "variant's own fields."
             )
             continue
+        except GraphRecursionError as e:
+            # The turn never ended: the model kept calling tools instead of
+            # answering. This used to land in the clause below and be printed as
+            # "structured output failures", which sent two investigations to the
+            # structured-output layer -- the one part that was working.
+            print(f"[turn did not end, {sup_good_patient} retries left] {e}")
+            supervisorMessage = supervisorMessage + (
+                "\n\nWARNING: your last turn hit the step limit without answering. "
+                "There is NO submit tool. Reply with your Act and NO tool call."
+            )
+            continue
+        except (ContextOverflowError, ModelInvalidRequestError) as e:
+            # A 400. Retrying the SAME request would fail identically -- but this
+            # retry does not resend it: _stream_agent's next call gets `|N` appended
+            # to its subgraph namespace, and a fresh namespace has empty
+            # channel_versions, so the turn restarts with an EMPTY message list
+            # (observed: three `|1` namespaces in this run, 11/11/5 checkpoints, all
+            # healthy short turns). That is what makes this worth catching: both
+            # deaths that have actually cost us a run were 400s -- context overflow
+            # on 2026-12-19, and a prefix-check mismatch is the other candidate --
+            # and both are cured by starting the turn over rather than by backoff.
+            print(f"[400, {sup_good_patient} retries left] {type(e).__name__}: {e}")
+            supervisorMessage = supervisorMessage + (
+                "\n\nWARNING: your last turn was rejected by the API and has been "
+                "started over, so you have no memory of it. Gather only what you "
+                "need, then reply with your Act and NO tool call."
+            )
+            continue
         except Exception as e:
-            # NOT a schema failure: transient API errors (529 after the SDK's own
-            # max_retries=2), _stream_agent's exhausted-namespace RuntimeError, etc.
-            # These still end the run. Known gap, deliberately left: a bounded
-            # retry-with-backoff here, and at the boss and worker call sites that
-            # have no guard at all, is a separate change.
-            print(f"Supervisor halted: structured output failures: {e}")
+            # NOT a schema failure, NOT a runaway turn, NOT a 400: transient API errors
+            # (529 after the SDK's own max_retries=2), _stream_agent's
+            # exhausted-namespace RuntimeError, etc. These still end the run.
+            # Known gap, deliberately left: a bounded retry-with-backoff here, and
+            # at the boss and worker call sites that have no guard at all.
+            print(f"Supervisor halted: {type(e).__name__}: {e}")
             exit()
 
     
+        if agent_response.get('structured_response') is None:
+            # `is None`, NOT `not in`: factory.py writes
+            # state["structured_response"] = None on EVERY model step that produced
+            # tool calls (measured: 500 such writes in the 2026-12-20 namespace, all
+            # type null). So the key is ALWAYS present and a `not in` test could
+            # never fire -- the next line would hand back None and `.action` would
+            # raise AttributeError OUTSIDE the try, which is the escape this guard
+            # exists to prevent.
+            print(f"[no structured_response, {sup_good_patient} retries left]")
+            supervisorMessage = supervisorMessage + (
+                "\n\nWARNING: your last turn ended without an Act. Reply with the "
+                "Act itself -- `action` holding a plan, advance, repeat or response."
+            )
+            continue
         agent_response = agent_response['structured_response']
         sup_good = True
         if isinstance(agent_response.action, Plan):
@@ -1543,7 +1665,13 @@ def create_planning_graph(config: dict) -> StateGraph:
         # ToolStrategy gave this agent is gone. It is replaced OUTSIDE the agent,
         # by the StructuredOutputError clause in the sup_good loop below.
         response_format=ProviderStrategy(Act),
-        middleware=[StateSyncMiddleware(), DisableParallelToolCallsMiddleware(), handle_tool_errors]  # Middleware to handle tool errors and cap structured output retries
+        # BoundTurnMiddleware is LAST (innermost) on purpose: it must set
+        # tool_choice AFTER DisableParallelToolCallsMiddleware has written
+        # parallel_tool_calls into model_settings, or that gets folded back
+        # into the choice and makes it malformed. It only implements
+        # wrap_model_call, so it is absent from the wrap_tool_call chain and
+        # StateSyncMiddleware stays outermost there, as its docstring requires.
+        middleware=[StateSyncMiddleware(), DisableParallelToolCallsMiddleware(), handle_tool_errors, BoundTurnMiddleware()]
     )
     
     # supervisor_agent = create_react_agent(llm, tools=supervisor_tools,
