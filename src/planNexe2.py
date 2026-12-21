@@ -10,6 +10,7 @@ from langchain.agents import create_agent, AgentState
 import copy
 from langgraph.types import Command
 from langgraph.errors import GraphRecursionError
+from langchain_core.exceptions import ContextOverflowError, ModelInvalidRequestError
 try:
     from typing import NotRequired
 except ImportError:  # python < 3.11
@@ -437,10 +438,18 @@ class BoundTurnMiddleware(AgentMiddleware):
     https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions
     """
 
-    # 60: the largest HEALTHY supervisor turn in this run dir is 60 checkpoints,
-    # about 29 tool calls (531 Supervisor namespaces, median 9). The runaway was
-    # ~480. So this has roughly 2x headroom over the worst healthy turn observed.
-    LIMIT = 60
+    # 25, measured over all 531 Supervisor namespaces in this run dir:
+    #   largest turn that ENDED NORMALLY   ~7 tool calls (15 checkpoints; p99 13)
+    #   2026-12-19 death                    29 tool calls (context overflow, 1.14M tok)
+    #   2026-12-20 death                   500 tool calls (recursion limit)
+    # So 25 is ~3.5x the worst healthy turn and fires BELOW the 12-19 overflow.
+    # An earlier draft said 60 "to clear the 54-call turn of 2026-12-18". Both
+    # halves were wrong: that turn made 29 supervisor calls, not 54 (the 54 added
+    # up query_explog across ALL agents -- 27 of them were the OER worker), and it
+    # did not end normally, it is the 12-19 death. 60 would have fired on neither
+    # failure. Mostly a runaway bound now: the per-call cost that caused the 12-19
+    # overflow was inspect_my_canvas at ~148k tokens, since bounded.
+    LIMIT = 25
     NO_TOOLS = {"type": "none"}
 
     def _apply(self, request):
@@ -1032,8 +1041,25 @@ def supervisor_chain_node(state, config, agent=None, name=None):
                 "There is NO submit tool. Reply with your Act and NO tool call."
             )
             continue
+        except (ContextOverflowError, ModelInvalidRequestError) as e:
+            # A 400. Retrying the SAME request would fail identically -- but this
+            # retry does not resend it: _stream_agent's next call gets `|N` appended
+            # to its subgraph namespace, and a fresh namespace has empty
+            # channel_versions, so the turn restarts with an EMPTY message list
+            # (observed: three `|1` namespaces in this run, 11/11/5 checkpoints, all
+            # healthy short turns). That is what makes this worth catching: both
+            # deaths that have actually cost us a run were 400s -- context overflow
+            # on 2026-12-19, and a prefix-check mismatch is the other candidate --
+            # and both are cured by starting the turn over rather than by backoff.
+            print(f"[400, {sup_good_patient} retries left] {type(e).__name__}: {e}")
+            supervisorMessage = supervisorMessage + (
+                "\n\nWARNING: your last turn was rejected by the API and has been "
+                "started over, so you have no memory of it. Gather only what you "
+                "need, then reply with your Act and NO tool call."
+            )
+            continue
         except Exception as e:
-            # NOT a schema failure and NOT a runaway turn: transient API errors
+            # NOT a schema failure, NOT a runaway turn, NOT a 400: transient API errors
             # (529 after the SDK's own max_retries=2), _stream_agent's
             # exhausted-namespace RuntimeError, etc. These still end the run.
             # Known gap, deliberately left: a bounded retry-with-backoff here, and
@@ -1042,11 +1068,14 @@ def supervisor_chain_node(state, config, agent=None, name=None):
             exit()
 
     
-        if 'structured_response' not in agent_response:
-            # Reachable now that BoundTurnMiddleware can end a turn by unbinding
-            # tools: the model may stop WITHOUT the parse succeeding. This line
-            # sits outside the try above, so a bare KeyError here would escape the
-            # node and kill the run with a traceback.
+        if agent_response.get('structured_response') is None:
+            # `is None`, NOT `not in`: factory.py writes
+            # state["structured_response"] = None on EVERY model step that produced
+            # tool calls (measured: 500 such writes in the 2026-12-20 namespace, all
+            # type null). So the key is ALWAYS present and a `not in` test could
+            # never fire -- the next line would hand back None and `.action` would
+            # raise AttributeError OUTSIDE the try, which is the escape this guard
+            # exists to prevent.
             print(f"[no structured_response, {sup_good_patient} retries left]")
             supervisorMessage = supervisorMessage + (
                 "\n\nWARNING: your last turn ended without an Act. Reply with the "

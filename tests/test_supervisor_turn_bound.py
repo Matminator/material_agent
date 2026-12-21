@@ -100,10 +100,18 @@ def test_reapplying_stays_well_formed():
     assert "parallel_tool_calls" not in s
 
 
-def test_limit_clears_the_largest_healthy_turn():
-    """Largest healthy supervisor turn observed in the live run dir is ~29 tool
-    calls (60 checkpoints); the runaway was ~480."""
-    assert BoundTurnMiddleware.LIMIT > 29
+def test_limit_sits_between_the_healthy_turns_and_the_deaths():
+    """Measured over all 531 Supervisor namespaces in the live run dir:
+    largest turn that ENDED NORMALLY ~7 tool calls; the 2026-12-19 death was 29
+    (context overflow); the 2026-12-20 death was 500 (recursion limit).
+
+    So the bound must clear 7 comfortably AND fire below 29. An earlier draft
+    used 60 on the belief that a healthy turn had taken 54 calls; that figure
+    summed query_explog across all agents, and the turn was a death, not a
+    healthy one. 60 would have fired on neither failure.
+    """
+    assert BoundTurnMiddleware.LIMIT > 7, "would cut short a normal turn"
+    assert BoundTurnMiddleware.LIMIT < 29, "would not have fired before the 12-19 overflow"
 
 
 def test_only_tool_calling_ai_messages_are_counted():
@@ -137,3 +145,31 @@ def test_prompt_tells_the_supervisor_there_is_no_submit_tool():
     low = supervisor_prompt.lower()
     assert "no submit tool" in low
     assert "stop calling tools" in low
+
+
+def test_structured_response_guard_tests_for_None_not_absence():
+    """factory.py writes state["structured_response"] = None on every model step
+    that produced tool calls (500 such writes, all null, in the 2026-12-20
+    namespace), so the key is always present. A `not in` test could never fire
+    and the next line would raise AttributeError outside the try.
+    """
+    import inspect
+    from src import planNexe2
+    src = inspect.getsource(planNexe2)
+    assert "agent_response.get('structured_response') is None" in src
+    assert "if 'structured_response' not in agent_response" not in src
+
+
+def test_a_400_is_retried_rather_than_fatal():
+    """Both deaths that cost a run were 400s, and a retry gets a fresh subgraph
+    namespace (empty message list), so starting the turn over is the cure."""
+    import inspect
+    from src import planNexe2
+    src = inspect.getsource(planNexe2)
+    assert "except (ContextOverflowError, ModelInvalidRequestError)" in src
+    # and the concrete Anthropic errors must actually be caught by those
+    from langchain_core.exceptions import ContextOverflowError, ModelInvalidRequestError
+    from langchain_anthropic.chat_models import (
+        AnthropicContextOverflowError, AnthropicInvalidRequestError)
+    assert issubclass(AnthropicContextOverflowError, ContextOverflowError)
+    assert issubclass(AnthropicInvalidRequestError, ModelInvalidRequestError)
