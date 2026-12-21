@@ -2,7 +2,7 @@ name: Tests
 
 # Runs the subset of the suite that needs no data outside the repo.
 #
-# Excluded, and why -- all six import src.tools or src.planNexe2 at module
+# Excluded, and why -- all seven import src.tools or src.planNexe2 at module
 # scope, which instantiates the AQ-GNoME Data_Handler. That dataset is a
 # separate DTU deposit (doi.org/10.11583/DTU.30738716), gitignored and in no
 # repository, so CI cannot obtain it:
@@ -13,9 +13,14 @@ name: Tests
 #   test_legacy_channel_migration.py
 #   test_supervisor_schema.py
 #   test_resume_serialization.py
+#   test_supervisor_turn_bound.py
+#
+# Adding a test that imports either module means adding it here too, or the job
+# fails at COLLECTION and the whole suite is skipped -- not just that file.
+# Run the excluded seven by hand on a machine that has the dataset.
 #
 # Everything else -- the guardrails, the wait gate, the disposition logic, the
-# step ledger, the resume helpers -- runs here. 339 tests.
+# step ledger, the resume helpers, the canvas inspect bound -- runs here.
 
 on:
   push:
@@ -46,4 +51,5 @@ jobs:
             --ignore=tests/test_artifact_store.py \
             --ignore=tests/test_legacy_channel_migration.py \
             --ignore=tests/test_supervisor_schema.py \
-            --ignore=tests/test_resume_serialization.py
+            --ignore=tests/test_resume_serialization.py \
+            --ignore=tests/test_supervisor_turn_bound.py
